@@ -1,0 +1,98 @@
+# AGENTS.md — Panduan Kerja & Guardrails Coding Agent
+
+Dokumen ini mengikat seluruh developer dan coding agent yang bekerja di repository **HEAVN**. Sebelum menulis atau mengubah kode, baca [PRD.md](./PRD.md) dan [CONTRACTS.md](./CONTRACTS.md).
+
+---
+
+## 1. Struktur Direktori Repository
+
+Gunakan struktur paket berikut secara konsisten agar pengembangan paralel Track A dan Track B bebas konflik:
+
+```text
+heavn/
+├── cmd/
+│   └── heavn/
+│       └── main.go              # Entrypoint: inisialisasi DB, auto-detect runtime, HTTP server
+├── internal/
+│   ├── db/                      # Pure-Go SQLite (modernc.org/sqlite), migrasi, CRUD, updater manifest.json
+│   ├── scanner/                 # Traversal rekursif, worker pool, deteksi hash/pattern/heuristics, SSE events
+│   ├── quarantine/              # Master key 0600, enkripsi/dekripsi AES-256-GCM, restore, delete
+│   ├── sandbox/                 # Auto-detect podman/docker, runner container, parser strace & scorer
+│   └── api/                     # HTTP router (/api/v1/*), handler REST + SSE, folder picker (/fs/browse)
+├── sandbox/
+│   └── Dockerfile               # Image Alpine Linux minimal + strace (tag: heavn-sandbox:alpine)
+├── web/
+│   ├── embed.go                 # go:embed static assets
+│   ├── index.html               # Minimalist 3-State UI + Header + Modal Karantina & Sandbox
+│   ├── styles.css
+│   └── app.js                   # Vanilla JS tanpa build step / bundler
+├── PRD.md
+├── CONTRACTS.md
+├── AGENTS.md
+└── TASKS.md
+```
+
+**Aturan Ketergantungan Antar-Paket:**
+- `internal/scanner`, `internal/quarantine`, `internal/sandbox`, dan `internal/db` **tidak boleh** saling mengimpor satu sama lain jika bisa diorkestrasi di `internal/api` atau lewat interface kecil.
+- `web/` hanya berkomunikasi dengan backend melalui endpoint yang tertulis di [CONTRACTS.md](./CONTRACTS.md).
+
+---
+
+## 2. Aturan Kontrak Ketat (`CONTRACTS.md` First)
+
+1. **Dilarang keras** mengubah nama endpoint, format error, field JSON (`camelCase`), nilai enum/verdict, skema tabel SQLite, atau tabel poin skor di kode tanpa memperbarui [CONTRACTS.md](./CONTRACTS.md) terlebih dahulu dan disepakati kedua track.
+2. **Dilarang** menambah dependency C/CGO atau library deteksi eksternal (mis. C-bindings YARA/libclamav). Pattern matching wajib memakai `regexp` / `bytes` bawaan Go.
+3. **Frontend Mock Policy:** Selama backend belum siap, `web/` diizinkan memakai fixture JSON lokal **yang strukturnya 100% identik** dengan payload di [CONTRACTS.md](./CONTRACTS.md), lalu switch ke endpoint asli tanpa mengubah struktur data UI.
+
+---
+
+## 3. Aturan Tech Stack & Perintah Standar
+
+- **Bahasa & Compiler:** Go (pure-Go wajib `CGO_ENABLED=0`).
+- **Database:** `modernc.org/sqlite` dengan pragma wajib `WAL`, `busy_timeout=5000`, `foreign_keys=ON`.
+- **Container Runtime:** Auto-detect saat startup: cek binary `podman` di `$PATH`, fallback ke `docker`; jika keduanya tidak ada, set `sandbox.available = false` secara graceful.
+
+### Perintah Standar Build, Run, dan Test
+```bash
+# 1. Build image sandbox Alpine + strace (pilih sesuai runtime host)
+podman build -t heavn-sandbox:alpine ./sandbox
+# atau:
+docker build -t heavn-sandbox:alpine ./sandbox
+
+# 2. Build single binary pure-Go (TANPA CGO)
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o heavn ./cmd/heavn
+
+# 3. Jalankan aplikasi lokal (bind localhost)
+./heavn
+
+# 4. Jalankan seluruh unit & integration test (tanpa CGO)
+CGO_ENABLED=0 go test -race ./...
+# Catatan: jika -race butuh CGO di lingkungan tertentu, jalankan:
+CGO_ENABLED=0 go test ./...
+```
+
+---
+
+## 4. Security Guardrails Wajib
+
+1. **DILARANG EKSEKUSI SAMPEL DI HOST:**
+   - Kode Go (baik di `scanner`, `quarantine`, `api`, maupun file `*_test.go`) **dilarang keras** memanggil `os/exec` untuk menjalankan file target/sampel uji secara langsung di OS host.
+   - Eksekusi file target hanya boleh terjadi di dalam container sandbox yang terisolasi.
+2. **FLAG ISOLASI WAJIB DI SANDBOX (`internal/sandbox`):**
+   Setiap pemanggilan `podman run` / `docker run` wajib menyertakan seluruh flag berikut tanpa kecuali:
+   - `--rm`
+   - `--network=none`
+   - `--read-only`
+   - `--tmpfs /tmp:rw,noexec,nosuid,size=32m`
+   - `--cap-drop=ALL`
+   - `--security-opt=no-new-privileges`
+   - `--memory=128m`
+   - `--cpus=0.5`
+   - `--pids-limit=64`
+   - Mount sampel target secara read-only (`-v <hostFile>:/sample/target:ro`) dan wajib dibungkus `context.WithTimeout` (default `10s`, maksimal `15s`) dengan kill paksa saat timeout.
+3. **KEAMANAN FILE KARANTINA & PATH TRAVERSAL:**
+   - File terkarantina di vault dan file master key AES-256-GCM wajib dibuat dengan izin `0600`.
+   - Endpoint `/fs/browse`, `/scan`, `/quarantine`, dan `/sandbox/analyze` wajib membersihkan path (`filepath.Clean`) serta menolak `/proc`, `/sys`, dan `/dev`.
+4. **DILARANG MOCK/HARDCODE DIAM-DIAM PADA LOGIKA PRODUKSI:**
+   - Dilarang me-return hasil sukses palsu, skor hardcode, atau signature dummy di kode produksi (`internal/*`, `cmd/*`) hanya agar unit test atau demo terlihat lulus.
+   - Unit test boleh mem-mock runner eksternal (`exec` container) via interface hanya untuk mengetes logika parsing `strace` di `*_test.go`, bukan di jalur kode produksi.
