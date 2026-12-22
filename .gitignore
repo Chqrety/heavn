@@ -3,3 +3,8 @@
 *.db-wal
 *.db-shm
 data/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
