@@ -28,6 +28,59 @@ class dbStatusAdapter:
             SignatureCount=st.SignatureCount,
         )
 
+    def ListActiveSignatures(self, ctx: object, sigType: str) -> list[db.Signature]:
+        return self._store.ListActiveSignatures(ctx, sigType)
+
+    def InsertScanHistory(self, ctx: object, rec: dict[str, object]) -> None:
+        self._store.InsertScanHistory(
+            ctx,
+            db.ScanRecord(
+                ID=str(rec["ID"]),
+                TargetPath=str(rec["TargetPath"]),
+                Status=str(rec["Status"]),
+                StartedAt=str(rec["StartedAt"]),
+            ),
+        )
+
+    def UpdateScanHistory(self, ctx: object, rec: dict[str, object]) -> None:
+        self._store.UpdateScanHistory(
+            ctx,
+            db.ScanRecord(
+                ID=str(rec["ID"]),
+                TargetPath=str(rec["TargetPath"]),
+                Status=str(rec["Status"]),
+                TotalFiles=int(rec.get("TotalFiles", 0)),  # type: ignore[arg-type]
+                ScannedFiles=int(rec.get("ScannedFiles", 0)),  # type: ignore[arg-type]
+                SkippedFiles=int(rec.get("SkippedFiles", 0)),  # type: ignore[arg-type]
+                InfectedCount=int(rec.get("InfectedCount", 0)),  # type: ignore[arg-type]
+                FindingsJSON=str(rec.get("FindingsJSON", "")),
+                ErrorMessage=str(rec.get("ErrorMessage", "")),
+                StartedAt=str(rec.get("StartedAt", "")),
+                FinishedAt=str(rec.get("FinishedAt", "")),
+            ),
+        )
+
+    def ApplyManifestUpdate(
+        self,
+        ctx: object,
+        version: str,
+        published_at: str,
+        signatures: list[dict[str, object]],
+    ) -> tuple[str, str, int, int, str]:
+        db_sigs = [
+            db.Signature(
+                ID=str(s["id"]),
+                Name=str(s["name"]),
+                Type=str(s["type"]),
+                Value=str(s["value"]),
+                Severity=str(s.get("severity", "medium")),
+                Description=str(s.get("description", "")),
+                Active=bool(s.get("active", True)),
+            )
+            for s in signatures
+        ]
+        return self._store.ApplyManifestUpdate(ctx, version, published_at, db_sigs)
+
 
 @final
 class _CLIArgs(argparse.Namespace):

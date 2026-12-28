@@ -170,6 +170,28 @@ class TestDB(unittest.TestCase):
         self.assertEqual(got_scan.ScannedFiles, 248)
         self.assertEqual(got_scan.InfectedCount, 1)
 
+    def test_apply_manifest_update_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Open(os.path.join(tmp, "heavn.db"))
+            try:
+                prev, curr, count, total, upd = store.ApplyManifestUpdate(
+                    None,
+                    "2026.12.28-1",
+                    "2026-12-28T09:00:00Z",
+                    [
+                        Signature("S1", "Test.One", "hash", "a" * 64, "critical", "d1", True),
+                        Signature("S2", "Test.Two", "pattern", "evil", "high", "d2", True),
+                    ],
+                )
+                self.assertEqual(prev, "0.0.0")
+                self.assertEqual(curr, "2026.12.28-1")
+                self.assertEqual(count, 2)
+                self.assertEqual(total, 2)
+                self.assertEqual(upd, "2026-12-28T09:00:00Z")
+                self.assertEqual(store.GetDBStatus(None).DBVersion, "2026.12.28-1")
+            finally:
+                store.Close()
+
 
 if __name__ == "__main__":
     _ = unittest.main()

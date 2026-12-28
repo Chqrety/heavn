@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+import json
 import mimetypes
 import os
+import re
+import threading
+import urllib.request
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Protocol, final
 from urllib.parse import parse_qs, urlparse
 
+from internal.scanner.scanner import ProgressSnapshot, ScanResult, Scanner, SignatureRule
+
 from .path import CleanBrowsePath, ErrForbiddenPath, ErrNotAbsolutePath, IsForbiddenPath
 from .response import (
+    ErrCodeConflict,
     ErrCodeInternalError,
     ErrCodeInvalidPath,
+    ErrCodeInvalidRequest,
+    ErrCodeNotFound,
+    ErrCodeUpdateFailed,
     ResponseWriter,
     writeError,
     writeJSON,
@@ -115,7 +127,46 @@ class Request:
     method: str
     path: str
     query: dict[str, list[str]] = field(default_factory=dict)
+    body: bytes = b""
     context: object = None
+
+
+class ScanAndUpdateStore(StatusStore, Protocol):
+    """Optional extended store methods for scan history, signatures, and DB updates."""
+
+    def ListActiveSignatures(self, ctx: object, sigType: str) -> list[object]: ...
+    def InsertScanHistory(self, ctx: object, rec: object) -> None: ...
+    def UpdateScanHistory(self, ctx: object, rec: object) -> None: ...
+    def ApplyManifestUpdate(
+        self,
+        ctx: object,
+        version: str,
+        published_at: str,
+        signatures: list[object],
+    ) -> tuple[str, str, int, int, str]: ...
+
+
+@dataclass
+class _ScanJob:
+    scan_id: str
+    target_path: str
+    started_at: str
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    cond: threading.Condition = field(default_factory=threading.Condition)
+    events: list[tuple[str, str]] = field(default_factory=list)
+    done: bool = False
+
+    def push(self, event_name: str, payload: dict[str, object], done: bool = False) -> None:
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        with self.cond:
+            self.events.append((event_name, encoded))
+            if done:
+                self.done = True
+            self.cond.notify_all()
+
+
+def _nowRFC3339() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @final
@@ -143,6 +194,7 @@ class _HTTPResponseWriter:
         if not self._headers_sent:
             self.WriteHeader(self._status)
         _ = self._handler.wfile.write(data)
+        self._handler.wfile.flush()
 
 
 RouteHandler = Callable[[ResponseWriter, Request], None]
@@ -157,6 +209,7 @@ class Server:
         store: StatusStore,
         sandbox: SandboxStatus,
         web_dir: str | Path | None = None,
+        manifest_path: str | Path | None = None,
     ) -> None:
         if sandbox.Image == "":
             sandbox.Image = defaultSandboxImage
@@ -165,11 +218,19 @@ class Server:
 
         self._store: StatusStore = store
         self._sandbox: SandboxStatus = sandbox
-        default_web = Path(__file__).resolve().parents[2] / "web"
-        self._web_dir: Path = Path(web_dir).resolve() if web_dir is not None else default_web
+        root_dir = Path(__file__).resolve().parents[2]
+        self._web_dir: Path = Path(web_dir).resolve() if web_dir is not None else (root_dir / "web")
+        self._manifest_path: Path = (
+            Path(manifest_path).resolve() if manifest_path is not None else (root_dir / "manifest.json")
+        )
+        self._scan_lock: threading.Lock = threading.Lock()
+        self._active_scan_id: str | None = None
+        self._scans: dict[str, _ScanJob] = {}
         self._routes: dict[tuple[str, str], RouteHandler] = {
             ("GET", "/api/v1/status"): self.handleStatus,
             ("GET", "/api/v1/fs/browse"): self.handleBrowse,
+            ("POST", "/api/v1/scan"): self.handleStartScan,
+            ("POST", "/api/v1/db/update"): self.handleDBUpdate,
         }
 
     def ServeHTTP(self, w: ResponseWriter, r: Request) -> None:
@@ -177,6 +238,23 @@ class Server:
         if handler is not None:
             handler(w, r)
             return
+
+        if r.path.startswith("/api/v1/scan/"):
+            parts = r.path.removeprefix("/api/v1/scan/").split("/")
+            if len(parts) == 2 and parts[0]:
+                scan_id, action = parts
+                if action == "stream":
+                    if r.method == "GET":
+                        self.handleScanStream(w, r, scan_id)
+                    else:
+                        w.WriteHeader(405)
+                    return
+                if action == "cancel":
+                    if r.method == "POST":
+                        self.handleScanCancel(w, r, scan_id)
+                    else:
+                        w.WriteHeader(405)
+                    return
 
         known_paths = {path for _, path in self._routes}
         if r.path in known_paths:
@@ -213,10 +291,17 @@ class Server:
         class _RequestHandler(BaseHTTPRequestHandler):
             def _dispatch(self) -> None:
                 parsed = urlparse(self.path)
+                raw_len = self.headers.get("Content-Length", "0")
+                try:
+                    length = max(0, int(raw_len))
+                except ValueError:
+                    length = 0
+                body = self.rfile.read(length) if length > 0 else b""
                 req = Request(
                     method=self.command,
                     path=parsed.path,
                     query=parse_qs(parsed.query, keep_blank_values=True),
+                    body=body,
                     context=None,
                 )
                 writer = _HTTPResponseWriter(self)
@@ -253,6 +338,9 @@ class Server:
             )
             return
 
+        with self._scan_lock:
+            active_id = self._active_scan_id
+
         writeJSON(
             w,
             200,
@@ -262,7 +350,7 @@ class Server:
                 SignatureCount=db_status.SignatureCount,
                 LastUpdatedAt=db_status.LastUpdatedAt,
                 Sandbox=self._sandbox,
-                ActiveScanID=None,
+                ActiveScanID=active_id,
             ),
         )
 
@@ -366,11 +454,361 @@ class Server:
             ),
         )
 
+    def handleStartScan(self, w: ResponseWriter, r: Request) -> None:
+        try:
+            payload = json.loads(r.body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            writeError(w, 400, ErrCodeInvalidRequest, "Payload JSON tidak valid.")
+            return
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("targetPath"), str) or not payload["targetPath"].strip():
+            writeError(w, 400, ErrCodeInvalidRequest, "Field targetPath wajib diisi.")
+            return
+
+        raw_path = payload["targetPath"].strip()
+        try:
+            target_path = CleanBrowsePath(raw_path)
+        except ErrForbiddenPath:
+            writeError(
+                w,
+                400,
+                ErrCodeInvalidPath,
+                "Akses ke direktori sistem virtual (/proc, /sys, /dev) ditolak.",
+                {"path": raw_path},
+            )
+            return
+        except ErrNotAbsolutePath:
+            writeError(w, 400, ErrCodeInvalidPath, "Path harus berupa path absolut.", {"path": raw_path})
+            return
+
+        if not os.path.isdir(target_path):
+            writeError(
+                w,
+                404,
+                ErrCodeInvalidPath,
+                "Direktori target tidak ditemukan atau bukan direktori.",
+                {"path": target_path},
+            )
+            return
+
+        with self._scan_lock:
+            if self._active_scan_id is not None:
+                writeError(
+                    w,
+                    409,
+                    ErrCodeConflict,
+                    "Masih ada pemindaian yang sedang berjalan.",
+                    {"activeScanId": self._active_scan_id},
+                )
+                return
+
+            scan_id = str(uuid.uuid4())
+            started_at = _nowRFC3339()
+            job = _ScanJob(scan_id=scan_id, target_path=target_path, started_at=started_at)
+            self._scans[scan_id] = job
+            self._active_scan_id = scan_id
+
+        if hasattr(self._store, "InsertScanHistory"):
+            try:
+                self._store.InsertScanHistory(  # type: ignore[attr-defined]
+                    r.context,
+                    {
+                        "ID": scan_id,
+                        "TargetPath": target_path,
+                        "Status": "running",
+                        "StartedAt": started_at,
+                    },
+                )
+            except Exception:
+                pass
+
+        worker = threading.Thread(target=self._runScanJob, args=(job,), daemon=True)
+        worker.start()
+
+        writeJSON(
+            w,
+            202,
+            {
+                "scanId": scan_id,
+                "status": "running",
+                "targetPath": target_path,
+                "startedAt": started_at,
+            },
+        )
+
+    def _runScanJob(self, job: _ScanJob) -> None:
+        rules: list[SignatureRule] = []
+        if hasattr(self._store, "ListActiveSignatures"):
+            try:
+                for sig_type in ("hash", "pattern"):
+                    for sig in self._store.ListActiveSignatures(None, sig_type):  # type: ignore[attr-defined]
+                        rules.append(
+                            SignatureRule(
+                                ID=str(getattr(sig, "ID", "")),
+                                Name=str(getattr(sig, "Name", "")),
+                                Type=str(getattr(sig, "Type", "")),
+                                Value=str(getattr(sig, "Value", "")),
+                                Severity=str(getattr(sig, "Severity", "medium")),
+                            )
+                        )
+            except Exception:
+                rules = []
+
+        def on_progress(snap: ProgressSnapshot) -> None:
+            job.push(
+                "progress",
+                {
+                    "scanId": job.scan_id,
+                    "totalFiles": snap.TotalFiles,
+                    "scannedFiles": snap.ScannedFiles,
+                    "skippedFiles": snap.SkippedFiles,
+                    "infectedCount": snap.InfectedCount,
+                    "percent": snap.Percent,
+                    "currentFile": snap.CurrentFile,
+                    "elapsedMs": snap.ElapsedMs,
+                },
+            )
+
+        res: ScanResult = Scanner(rules=rules).Scan(
+            job.target_path,
+            cancel_event=job.cancel_event,
+            on_progress=on_progress,
+        )
+        finished_at = _nowRFC3339()
+        findings_dicts = [f.to_dict() for f in res.Findings]
+
+        if hasattr(self._store, "UpdateScanHistory"):
+            try:
+                self._store.UpdateScanHistory(  # type: ignore[attr-defined]
+                    None,
+                    {
+                        "ID": job.scan_id,
+                        "TargetPath": job.target_path,
+                        "Status": res.Status,
+                        "TotalFiles": res.TotalFiles,
+                        "ScannedFiles": res.ScannedFiles,
+                        "SkippedFiles": res.SkippedFiles,
+                        "InfectedCount": res.InfectedCount,
+                        "FindingsJSON": json.dumps(findings_dicts, separators=(",", ":"), ensure_ascii=False),
+                        "ErrorMessage": res.ErrorMessage,
+                        "StartedAt": job.started_at,
+                        "FinishedAt": finished_at,
+                    },
+                )
+            except Exception:
+                pass
+
+        with self._scan_lock:
+            if self._active_scan_id == job.scan_id:
+                self._active_scan_id = None
+
+        if res.Status == "completed":
+            job.push(
+                "completed",
+                {
+                    "scanId": job.scan_id,
+                    "status": "completed",
+                    "targetPath": job.target_path,
+                    "totalFiles": res.TotalFiles,
+                    "scannedFiles": res.ScannedFiles,
+                    "skippedFiles": res.SkippedFiles,
+                    "infectedCount": res.InfectedCount,
+                    "elapsedMs": res.ElapsedMs,
+                    "startedAt": job.started_at,
+                    "finishedAt": finished_at,
+                    "findings": findings_dicts,
+                },
+                done=True,
+            )
+        elif res.Status == "cancelled":
+            job.push(
+                "cancelled",
+                {
+                    "scanId": job.scan_id,
+                    "status": "cancelled",
+                    "scannedFiles": res.ScannedFiles,
+                    "skippedFiles": res.SkippedFiles,
+                    "infectedCount": res.InfectedCount,
+                    "elapsedMs": res.ElapsedMs,
+                },
+                done=True,
+            )
+        else:
+            job.push(
+                "error",
+                {
+                    "scanId": job.scan_id,
+                    "code": ErrCodeInternalError,
+                    "message": res.ErrorMessage or "Gagal memindai direktori target.",
+                },
+                done=True,
+            )
+
+    def handleScanStream(self, w: ResponseWriter, _r: Request, scan_id: str) -> None:
+        with self._scan_lock:
+            job = self._scans.get(scan_id)
+        if job is None:
+            writeError(w, 404, ErrCodeNotFound, "Scan ID tidak ditemukan.", {"scanId": scan_id})
+            return
+
+        w.SetHeader("Content-Type", "text/event-stream; charset=utf-8")
+        w.SetHeader("Cache-Control", "no-cache")
+        w.SetHeader("Connection", "keep-alive")
+        w.WriteHeader(200)
+
+        idx = 0
+        while True:
+            with job.cond:
+                while idx >= len(job.events) and not job.done:
+                    _ = job.cond.wait(timeout=1.0)
+                batch = job.events[idx:]
+                idx += len(batch)
+                is_done = job.done and idx >= len(job.events)
+
+            for ev_name, ev_data in batch:
+                chunk = f"event: {ev_name}\ndata: {ev_data}\n\n".encode("utf-8")
+                try:
+                    w.Write(chunk)
+                except OSError:
+                    return
+
+            if is_done:
+                return
+
+    def handleScanCancel(self, w: ResponseWriter, _r: Request, scan_id: str) -> None:
+        with self._scan_lock:
+            job = self._scans.get(scan_id)
+        if job is None:
+            writeError(w, 404, ErrCodeNotFound, "Scan ID tidak ditemukan.", {"scanId": scan_id})
+            return
+
+        job.cancel_event.set()
+        writeJSON(w, 200, {"scanId": scan_id, "status": "cancelled"})
+
+    def handleDBUpdate(self, w: ResponseWriter, r: Request) -> None:
+        if not hasattr(self._store, "ApplyManifestUpdate"):
+            writeError(w, 500, ErrCodeInternalError, "Store tidak mendukung update database.")
+            return
+
+        manifest_url = ""
+        if r.body.strip():
+            try:
+                body_obj = json.loads(r.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                writeError(w, 400, ErrCodeInvalidRequest, "Payload JSON tidak valid.")
+                return
+            if not isinstance(body_obj, dict):
+                writeError(w, 400, ErrCodeInvalidRequest, "Payload JSON harus berupa objek.")
+                return
+            raw_url = body_obj.get("manifestUrl", "")
+            if raw_url is not None and not isinstance(raw_url, str):
+                writeError(w, 400, ErrCodeInvalidRequest, "manifestUrl harus berupa string.")
+                return
+            manifest_url = (raw_url or "").strip()
+
+        try:
+            if manifest_url.startswith(("http://", "https://")):
+                with urllib.request.urlopen(manifest_url, timeout=10) as resp:
+                    raw_manifest = resp.read()
+            else:
+                local_path = (
+                    Path(manifest_url.removeprefix("file://"))
+                    if manifest_url
+                    else self._manifest_path
+                )
+                raw_manifest = local_path.read_bytes()
+        except Exception as exc:
+            writeError(w, 502, ErrCodeUpdateFailed, f"Gagal membaca manifest: {exc}")
+            return
+
+        try:
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            writeError(w, 422, ErrCodeUpdateFailed, f"Format manifest JSON tidak valid: {exc}")
+            return
+
+        if not isinstance(manifest, dict):
+            writeError(w, 422, ErrCodeUpdateFailed, "Manifest harus berupa objek JSON.")
+            return
+
+        version = manifest.get("version")
+        published_at = manifest.get("publishedAt")
+        sigs_raw = manifest.get("signatures")
+        if (
+            not isinstance(version, str)
+            or not version.strip()
+            or not isinstance(sigs_raw, list)
+        ):
+            writeError(w, 422, ErrCodeUpdateFailed, "Manifest wajib memiliki version dan daftar signatures.")
+            return
+
+        validated: list[dict[str, object]] = []
+        for idx, item in enumerate(sigs_raw):
+            if not isinstance(item, dict):
+                writeError(w, 422, ErrCodeUpdateFailed, f"Signature index {idx} tidak valid.")
+                return
+            sid = item.get("id")
+            sname = item.get("name")
+            stype = item.get("type")
+            sval = item.get("value")
+            if (
+                not isinstance(sid, str)
+                or not sid
+                or not isinstance(sname, str)
+                or not sname
+                or stype not in ("hash", "pattern")
+                or not isinstance(sval, str)
+                or not sval
+            ):
+                writeError(w, 422, ErrCodeUpdateFailed, f"Field wajib signature index {idx} tidak lengkap.")
+                return
+            if stype == "pattern":
+                try:
+                    _ = re.compile(sval)
+                except re.error as exc:
+                    writeError(w, 422, ErrCodeUpdateFailed, f"Regex signature {sid} tidak valid: {exc}")
+                    return
+            validated.append(
+                {
+                    "id": sid,
+                    "name": sname,
+                    "type": stype,
+                    "value": sval,
+                    "severity": str(item.get("severity") or "medium"),
+                    "description": str(item.get("description") or ""),
+                    "active": bool(item.get("active", True)),
+                }
+            )
+
+        try:
+            prev_ver, curr_ver, added, total, upd_at = self._store.ApplyManifestUpdate(  # type: ignore[attr-defined]
+                r.context,
+                version.strip(),
+                published_at if isinstance(published_at, str) else _nowRFC3339(),
+                validated,
+            )
+        except Exception as exc:
+            writeError(w, 500, ErrCodeInternalError, f"Gagal menyimpan update DB: {exc}")
+            return
+
+        writeJSON(
+            w,
+            200,
+            {
+                "previousVersion": prev_ver,
+                "currentVersion": curr_ver,
+                "addedOrUpdated": added,
+                "totalSignatures": total,
+                "updatedAt": upd_at,
+            },
+        )
+
 
 def NewServer(
     store: StatusStore,
     sandbox: SandboxStatus,
     web_dir: str | Path | None = None,
+    manifest_path: str | Path | None = None,
 ) -> Server:
     """Constructs an API Server and registers v1 routes."""
-    return Server(store, sandbox, web_dir=web_dir)
+    return Server(store, sandbox, web_dir=web_dir, manifest_path=manifest_path)

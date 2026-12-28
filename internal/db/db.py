@@ -343,6 +343,67 @@ class Store:
             row = _fetchOne(self.DB(), "SELECT COUNT(*) FROM signatures WHERE active = 1")
             return _asInt(row[0]) if row is not None else 0
 
+    def ApplyManifestUpdate(
+        self,
+        ctx: object,
+        version: str,
+        published_at: str,
+        signatures: list[Signature],
+    ) -> tuple[str, str, int, int, str]:
+        """Applies a manifest update in a single transaction.
+
+        Returns (previousVersion, currentVersion, addedOrUpdated, totalSignatures, updatedAt).
+        """
+        _ = ctx
+        updated_at = published_at or nowRFC3339()
+        with self._lock:
+            conn = self.DB()
+            row_ver = _fetchOne(conn, "SELECT value FROM db_metadata WHERE key = 'db_version'")
+            prev_version = _asStr(row_ver[0]) if row_ver is not None else "0.0.0"
+
+            try:
+                _ = conn.execute("BEGIN")
+                for sig in signatures:
+                    sig_upd = sig.UpdatedAt if sig.UpdatedAt != "" else updated_at
+                    _ = conn.execute(
+                        """INSERT INTO signatures (id, name, type, value, severity, description, active, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                          name = excluded.name,
+                          type = excluded.type,
+                          value = excluded.value,
+                          severity = excluded.severity,
+                          description = excluded.description,
+                          active = excluded.active,
+                          updated_at = excluded.updated_at""",
+                        (
+                            sig.ID,
+                            sig.Name,
+                            sig.Type,
+                            sig.Value,
+                            sig.Severity,
+                            sig.Description,
+                            1 if sig.Active else 0,
+                            sig_upd,
+                        ),
+                    )
+                for key, val in (("db_version", version), ("last_updated_at", updated_at)):
+                    _ = conn.execute(
+                        """INSERT INTO db_metadata (key, value, updated_at) VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET
+                          value = excluded.value,
+                          updated_at = excluded.updated_at""",
+                        (key, val, updated_at),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+            row_cnt = _fetchOne(conn, "SELECT COUNT(*) FROM signatures WHERE active = 1")
+            total = _asInt(row_cnt[0]) if row_cnt is not None else 0
+            return prev_version, version, len(signatures), total, updated_at
+
     def InsertQuarantineItem(self, ctx: object, item: QuarantineItem) -> None:
         """Inserts a new quarantine record."""
         _ = ctx
