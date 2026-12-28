@@ -1,0 +1,33 @@
+{
+  "version": "2026.12.28-1",
+  "publishedAt": "2026-12-28T09:00:00Z",
+  "signatures": [
+    {
+      "id": "SIG-HASH-0001",
+      "name": "Test.Linux.EICARLike",
+      "type": "hash",
+      "value": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+      "severity": "critical",
+      "description": "Contoh hash signature statis EICAR-like",
+      "active": true
+    },
+    {
+      "id": "SIG-PAT-0001",
+      "name": "Script.Linux.ReverseShellBash",
+      "type": "pattern",
+      "value": "/dev/tcp/[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,5}",
+      "severity": "high",
+      "description": "Pola koneksi bash /dev/tcp",
+      "active": true
+    },
+    {
+      "id": "SIG-PAT-0002",
+      "name": "Script.Linux.PipeShellDownload",
+      "type": "pattern",
+      "value": "(curl|wget)\\s+https?://[^\\s|]+\\|\\s*(sh|bash)",
+      "severity": "high",
+      "description": "Pola download lalu eksekusi langsung ke shell",
+      "active": true
+    }
+  ]
+}

@@ -20,6 +20,9 @@
   </header>
 
   <main class="container">
+    <div id="global-notice" class="notice" hidden></div>
+
+    <!-- State 1: Idle -->
     <section id="state-idle" class="card">
       <h1>Pilih Folder untuk Dipindai</h1>
       <p class="subtitle">Navigasi direktori secara visual, lalu klik <strong>Cek Virus</strong>.</p>
@@ -29,15 +32,79 @@
         <div class="current-path" id="current-path" title="">-</div>
       </div>
 
-      <div id="picker-notice" class="notice" hidden></div>
-
       <ul class="dir-list" id="dir-list" aria-label="Daftar subdirektori"></ul>
 
       <div class="primary-actions">
         <button type="button" class="btn btn-primary" id="btn-scan">Cek Virus</button>
       </div>
     </section>
+
+    <!-- State 2: Scanning -->
+    <section id="state-scanning" class="card" hidden>
+      <h1>Memindai Direktori...</h1>
+      <p class="subtitle" id="scan-target-label">-</p>
+
+      <div class="progress-wrap" aria-label="Progres pemindaian">
+        <div class="progress-bar" id="scan-progress-bar" style="width: 0%"></div>
+      </div>
+      <div class="progress-meta">
+        <span id="scan-percent">0%</span>
+        <span id="scan-counters">0 / 0 file • 0 dilewati • 0 ancaman</span>
+      </div>
+      <div class="current-file" id="scan-current-file">Menyiapkan pemindaian...</div>
+
+      <div class="primary-actions">
+        <button type="button" class="btn btn-danger" id="btn-cancel-scan">Batal</button>
+      </div>
+    </section>
+
+    <!-- State 3: Result -->
+    <section id="state-result" class="card" hidden>
+      <div class="result-header">
+        <div>
+          <h1 id="result-title">Hasil Pemindaian</h1>
+          <p class="subtitle" id="result-summary">-</p>
+        </div>
+        <button type="button" class="btn btn-secondary" id="btn-new-scan">Scan Baru</button>
+      </div>
+
+      <div id="result-clean" class="clean-banner" hidden>
+        Tidak ada ancaman ditemukan di direktori ini.
+      </div>
+
+      <div class="table-wrap" id="findings-wrap" hidden>
+        <table class="findings-table">
+          <thead>
+            <tr>
+              <th>Nama Ancaman</th>
+              <th>Metode</th>
+              <th>Path File</th>
+              <th>Skor / Verdict</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="findings-body"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
+
+  <!-- Modal Hasil Sandbox -->
+  <div id="sandbox-modal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="sandbox-modal-title">
+      <div class="modal-header">
+        <h2 id="sandbox-modal-title">Hasil Uji Sandbox</h2>
+        <button type="button" class="btn btn-secondary" id="btn-close-sandbox">Tutup</button>
+      </div>
+      <p class="subtitle" id="sandbox-file-label">-</p>
+      <div class="sandbox-metrics">
+        <span class="metric-pill" id="sandbox-score">Skor: 0/100</span>
+        <span class="badge" id="sandbox-verdict">SAFE</span>
+        <span class="metric-pill" id="sandbox-duration">0 ms</span>
+      </div>
+      <ul class="behavior-list" id="sandbox-behaviors"></ul>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>
