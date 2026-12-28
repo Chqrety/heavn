@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "heavn"
+version = "0.1.0"
+description = "HEAVN Local Antivirus"
+readme = "PRD.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+heavn = "cmd.heavn.main:main"
+
+[tool.setuptools.packages.find]
+include = ["cmd*", "internal*"]
+
+[tool.pytest.ini_options]
+testpaths = ["internal"]
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+include = ["cmd", "internal"]
+exclude = [".venv", "**/__pycache__"]
+extraPaths = ["."]
+venvPath = "."
+venv = ".venv"

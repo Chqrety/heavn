@@ -96,3 +96,15 @@ CGO_ENABLED=0 go test ./...
 4. **DILARANG MOCK/HARDCODE DIAM-DIAM PADA LOGIKA PRODUKSI:**
    - Dilarang me-return hasil sukses palsu, skor hardcode, atau signature dummy di kode produksi (`internal/*`, `cmd/*`) hanya agar unit test atau demo terlihat lulus.
    - Unit test boleh mem-mock runner eksternal (`exec` container) via interface hanya untuk mengetes logika parsing `strace` di `*_test.go`, bukan di jalur kode produksi.
+
+---
+
+## 5. Aturan Git Commit & Push
+
+Setiap kali diminta melakukan commit dan push, wajib mengikuti urutan berikut:
+1. **Inspeksi Perubahan:** Jalankan `git status` dan `git diff` terlebih dahulu untuk memeriksa seluruh perubahan.
+2. **Atomic Commits:** Dilarang langsung menjalankan `git add .`. Kelompokkan perubahan berdasarkan konteks/fitur menggunakan `git add <file>` secara terpisah.
+3. **Filter File Sensitif:** Pastikan `.env`, credentials, kunci privat, maupun file sementara tidak ikut ter-stage.
+4. **Format Conventional Commits:** Gunakan `<type>(<scope>): <deskripsi singkat>` (mis. `feat(api): tambah endpoint status`, `fix(db): perbaiki pragma WAL`).
+5. **Gaya Pesan Commit:** Judul to the point (maksimal 50–72 karakter), kalimat aktif/imperatif, tanpa basa-basi.
+6. **Push & Laporan:** Setelah seluruh perubahan ter-commit rapi, jalankan `git push` ke branch aktif dan laporkan ringkasan commit yang dibuat.
