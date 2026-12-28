@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import mimetypes
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from typing import Protocol, final
 from urllib.parse import parse_qs, urlparse
 
@@ -150,7 +152,12 @@ RouteHandler = Callable[[ResponseWriter, Request], None]
 class Server:
     """Exposes the HEAVN HTTP API endpoints."""
 
-    def __init__(self, store: StatusStore, sandbox: SandboxStatus) -> None:
+    def __init__(
+        self,
+        store: StatusStore,
+        sandbox: SandboxStatus,
+        web_dir: str | Path | None = None,
+    ) -> None:
         if sandbox.Image == "":
             sandbox.Image = defaultSandboxImage
         if sandbox.Runtime == "":
@@ -158,6 +165,8 @@ class Server:
 
         self._store: StatusStore = store
         self._sandbox: SandboxStatus = sandbox
+        default_web = Path(__file__).resolve().parents[2] / "web"
+        self._web_dir: Path = Path(web_dir).resolve() if web_dir is not None else default_web
         self._routes: dict[tuple[str, str], RouteHandler] = {
             ("GET", "/api/v1/status"): self.handleStatus,
             ("GET", "/api/v1/fs/browse"): self.handleBrowse,
@@ -174,7 +183,28 @@ class Server:
             w.WriteHeader(405)
             return
 
+        if r.method == "GET" and not r.path.startswith("/api/"):
+            self._serveStatic(w, r.path)
+            return
+
         w.WriteHeader(404)
+
+    def _serveStatic(self, w: ResponseWriter, req_path: str) -> None:
+        rel = "index.html" if req_path in ("", "/") else req_path.lstrip("/")
+        candidate = (self._web_dir / rel).resolve()
+        if not candidate.is_relative_to(self._web_dir) or not candidate.is_file():
+            w.WriteHeader(404)
+            return
+
+        ctype, _ = mimetypes.guess_type(candidate.name)
+        if ctype is None:
+            ctype = "application/octet-stream"
+        elif ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype = f"{ctype}; charset=utf-8"
+
+        w.SetHeader("Content-Type", ctype)
+        w.WriteHeader(200)
+        w.Write(candidate.read_bytes())
 
     def Handler(self) -> type[BaseHTTPRequestHandler]:
         """Returns a BaseHTTPRequestHandler class bound to this Server."""
@@ -337,6 +367,10 @@ class Server:
         )
 
 
-def NewServer(store: StatusStore, sandbox: SandboxStatus) -> Server:
+def NewServer(
+    store: StatusStore,
+    sandbox: SandboxStatus,
+    web_dir: str | Path | None = None,
+) -> Server:
     """Constructs an API Server and registers v1 routes."""
-    return Server(store, sandbox)
+    return Server(store, sandbox, web_dir=web_dir)

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HEAVN — Local Antivirus</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-name" id="app-name">HEAVN</span>
+      <span class="db-badge" id="db-status">Memuat status DB...</span>
+    </div>
+    <nav class="topbar-actions">
+      <button type="button" class="btn btn-secondary" id="btn-update-db">Update DB</button>
+      <button type="button" class="btn btn-secondary" id="btn-quarantine">Karantina</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section id="state-idle" class="card">
+      <h1>Pilih Folder untuk Dipindai</h1>
+      <p class="subtitle">Navigasi direktori secara visual, lalu klik <strong>Cek Virus</strong>.</p>
+
+      <div class="picker-toolbar">
+        <button type="button" class="btn btn-secondary" id="btn-parent" disabled>Naik</button>
+        <div class="current-path" id="current-path" title="">-</div>
+      </div>
+
+      <div id="picker-notice" class="notice" hidden></div>
+
+      <ul class="dir-list" id="dir-list" aria-label="Daftar subdirektori"></ul>
+
+      <div class="primary-actions">
+        <button type="button" class="btn btn-primary" id="btn-scan">Cek Virus</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -159,6 +159,24 @@ class TestAPI(unittest.TestCase):
             assert isinstance(err_obj, dict)
             self.assertEqual(err_obj["code"], ErrCodeInvalidPath)
 
+    def test_serve_static_web_and_block_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            index_file = os.path.join(tmp_dir, "index.html")
+            with open(index_file, "w", encoding="utf-8") as fh:
+                fh.write("<!doctype html><html><body>HEAVN</body></html>")
+
+            srv = NewServer(stubStatusStore(), SandboxStatus(), web_dir=tmp_dir)
+
+            rec_root = ResponseRecorder()
+            srv.ServeHTTP(rec_root, newTestRequest("GET", "/"))
+            self.assertEqual(rec_root.Code, 200)
+            self.assertEqual(rec_root.Headers.get("Content-Type"), "text/html; charset=utf-8")
+            self.assertIn(b"HEAVN", rec_root.Body)
+
+            rec_trav = ResponseRecorder()
+            srv.ServeHTTP(rec_trav, newTestRequest("GET", "/../etc/passwd"))
+            self.assertEqual(rec_trav.Code, 404)
+
 
 if __name__ == "__main__":
     _ = unittest.main()
