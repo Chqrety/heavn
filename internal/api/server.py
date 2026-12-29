@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Protocol, final
 from urllib.parse import parse_qs, urlparse
 
+from internal.quarantine.vault import Vault
+from internal.sandbox.sandbox import AnalyzeFile, RuntimeInfo, RuntimeUnavailableError
 from internal.scanner.scanner import ProgressSnapshot, ScanResult, Scanner, SignatureRule
 
 from .path import CleanBrowsePath, ErrForbiddenPath, ErrNotAbsolutePath, IsForbiddenPath
@@ -24,6 +26,7 @@ from .response import (
     ErrCodeInvalidPath,
     ErrCodeInvalidRequest,
     ErrCodeNotFound,
+    ErrCodeRuntimeUnavailable,
     ErrCodeUpdateFailed,
     ResponseWriter,
     writeError,
@@ -210,6 +213,7 @@ class Server:
         sandbox: SandboxStatus,
         web_dir: str | Path | None = None,
         manifest_path: str | Path | None = None,
+        vault_dir: str | Path | None = None,
     ) -> None:
         if sandbox.Image == "":
             sandbox.Image = defaultSandboxImage
@@ -223,6 +227,10 @@ class Server:
         self._manifest_path: Path = (
             Path(manifest_path).resolve() if manifest_path is not None else (root_dir / "manifest.json")
         )
+        self._vault_dir: Path = (
+            Path(vault_dir).resolve() if vault_dir is not None else (root_dir / "data" / "vault")
+        )
+        self._vault: Vault | None = None
         self._scan_lock: threading.Lock = threading.Lock()
         self._active_scan_id: str | None = None
         self._scans: dict[str, _ScanJob] = {}
@@ -231,6 +239,9 @@ class Server:
             ("GET", "/api/v1/fs/browse"): self.handleBrowse,
             ("POST", "/api/v1/scan"): self.handleStartScan,
             ("POST", "/api/v1/db/update"): self.handleDBUpdate,
+            ("GET", "/api/v1/quarantine"): self.handleListQuarantine,
+            ("POST", "/api/v1/quarantine"): self.handleQuarantineFile,
+            ("POST", "/api/v1/sandbox/analyze"): self.handleSandboxAnalyze,
         }
 
     def ServeHTTP(self, w: ResponseWriter, r: Request) -> None:
@@ -255,6 +266,21 @@ class Server:
                     else:
                         w.WriteHeader(405)
                     return
+
+        if r.path.startswith("/api/v1/quarantine/"):
+            parts = r.path.removeprefix("/api/v1/quarantine/").split("/")
+            if len(parts) == 2 and parts[0] and parts[1] == "restore":
+                if r.method == "POST":
+                    self.handleRestoreQuarantine(w, r, parts[0])
+                else:
+                    w.WriteHeader(405)
+                return
+            if len(parts) == 1 and parts[0]:
+                if r.method == "DELETE":
+                    self.handleDeleteQuarantine(w, r, parts[0])
+                else:
+                    w.WriteHeader(405)
+                return
 
         known_paths = {path for _, path in self._routes}
         if r.path in known_paths:
@@ -803,12 +829,208 @@ class Server:
             },
         )
 
+    def _getVault(self) -> Vault:
+        if self._vault is None:
+            self._vault = Vault(str(self._vault_dir))
+        return self._vault
+
+    def handleListQuarantine(self, w: ResponseWriter, r: Request) -> None:
+        if not hasattr(self._store, "ListQuarantineItems"):
+            writeError(w, 500, ErrCodeInternalError, "Store tidak mendukung karantina.")
+            return
+        try:
+            items = self._store.ListQuarantineItems(r.context)  # type: ignore[attr-defined]
+        except Exception as exc:
+            writeError(w, 500, ErrCodeInternalError, f"Gagal membaca daftar karantina: {exc}")
+            return
+
+        payload = [
+            {
+                "id": it.ID,
+                "originalPath": it.OriginalPath,
+                "originalName": it.OriginalName,
+                "sha256": it.SHA256,
+                "threatName": it.ThreatName,
+                "detectionMethod": it.DetectionMethod,
+                "fileSize": it.FileSize,
+                "quarantinedAt": it.QuarantinedAt,
+            }
+            for it in items
+        ]
+        writeJSON(w, 200, {"items": payload})
+
+    def handleQuarantineFile(self, w: ResponseWriter, r: Request) -> None:
+        if not hasattr(self._store, "InsertQuarantineItem"):
+            writeError(w, 500, ErrCodeInternalError, "Store tidak mendukung karantina.")
+            return
+        try:
+            body = json.loads(r.body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            writeError(w, 400, ErrCodeInvalidRequest, "Payload JSON tidak valid.")
+            return
+
+        if not isinstance(body, dict) or not isinstance(body.get("filePath"), str) or not body["filePath"].strip():
+            writeError(w, 400, ErrCodeInvalidRequest, "Field filePath wajib diisi.")
+            return
+
+        raw_path = body["filePath"].strip()
+        try:
+            clean_path = CleanBrowsePath(raw_path)
+        except ErrForbiddenPath:
+            writeError(w, 400, ErrCodeInvalidPath, "Akses ke direktori terlarang ditolak.", {"path": raw_path})
+            return
+        except ErrNotAbsolutePath:
+            writeError(w, 400, ErrCodeInvalidPath, "Path harus berupa path absolut.", {"path": raw_path})
+            return
+
+        if not os.path.isfile(clean_path):
+            writeError(w, 404, ErrCodeInvalidPath, "File target tidak ditemukan.", {"path": clean_path})
+            return
+
+        threat_name = str(body.get("threatName") or "Unknown.Threat")
+        method = str(body.get("detectionMethod") or "heuristic")
+
+        try:
+            q = self._getVault().Quarantine(clean_path)
+            self._store.InsertQuarantineItem(  # type: ignore[attr-defined]
+                r.context,
+                {
+                    "ID": q.ID,
+                    "OriginalPath": q.OriginalPath,
+                    "OriginalName": q.OriginalName,
+                    "SHA256": q.SHA256,
+                    "ThreatName": threat_name,
+                    "DetectionMethod": method,
+                    "FileSize": q.FileSize,
+                    "OriginalMode": q.OriginalMode,
+                    "VaultFilename": q.VaultFilename,
+                    "QuarantinedAt": q.QuarantinedAt,
+                },
+            )
+        except Exception as exc:
+            writeError(w, 500, ErrCodeInternalError, f"Gagal mengkarantina file: {exc}")
+            return
+
+        writeJSON(
+            w,
+            201,
+            {
+                "id": q.ID,
+                "originalPath": q.OriginalPath,
+                "originalName": q.OriginalName,
+                "sha256": q.SHA256,
+                "threatName": threat_name,
+                "detectionMethod": method,
+                "fileSize": q.FileSize,
+                "quarantinedAt": q.QuarantinedAt,
+            },
+        )
+
+    def handleRestoreQuarantine(self, w: ResponseWriter, r: Request, item_id: str) -> None:
+        if not hasattr(self._store, "GetQuarantineItem") or not hasattr(self._store, "DeleteQuarantineItem"):
+            writeError(w, 500, ErrCodeInternalError, "Store tidak mendukung karantina.")
+            return
+        try:
+            item = self._store.GetQuarantineItem(r.context, item_id)  # type: ignore[attr-defined]
+        except Exception:
+            writeError(w, 404, ErrCodeNotFound, "Item karantina tidak ditemukan.", {"id": item_id})
+            return
+
+        try:
+            self._getVault().Restore(item.VaultFilename, item.OriginalPath, item.OriginalMode)
+            _ = self._store.DeleteQuarantineItem(r.context, item_id)  # type: ignore[attr-defined]
+        except FileExistsError:
+            writeError(
+                w,
+                409,
+                ErrCodeConflict,
+                "File sudah ada di lokasi tujuan restore.",
+                {"path": item.OriginalPath},
+            )
+            return
+        except Exception as exc:
+            writeError(w, 500, ErrCodeInternalError, f"Gagal me-restore file: {exc}")
+            return
+
+        writeJSON(w, 200, {"id": item_id, "restoredPath": item.OriginalPath})
+
+    def handleDeleteQuarantine(self, w: ResponseWriter, r: Request, item_id: str) -> None:
+        if not hasattr(self._store, "GetQuarantineItem") or not hasattr(self._store, "DeleteQuarantineItem"):
+            writeError(w, 500, ErrCodeInternalError, "Store tidak mendukung karantina.")
+            return
+        try:
+            item = self._store.GetQuarantineItem(r.context, item_id)  # type: ignore[attr-defined]
+        except Exception:
+            writeError(w, 404, ErrCodeNotFound, "Item karantina tidak ditemukan.", {"id": item_id})
+            return
+
+        try:
+            self._getVault().Delete(item.VaultFilename)
+            _ = self._store.DeleteQuarantineItem(r.context, item_id)  # type: ignore[attr-defined]
+        except Exception as exc:
+            writeError(w, 500, ErrCodeInternalError, f"Gagal menghapus item karantina: {exc}")
+            return
+
+        writeJSON(w, 200, {"id": item_id, "deleted": True})
+
+    def handleSandboxAnalyze(self, w: ResponseWriter, r: Request) -> None:
+        try:
+            body = json.loads(r.body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            writeError(w, 400, ErrCodeInvalidRequest, "Payload JSON tidak valid.")
+            return
+
+        if not isinstance(body, dict) or not isinstance(body.get("filePath"), str) or not body["filePath"].strip():
+            writeError(w, 400, ErrCodeInvalidRequest, "Field filePath wajib diisi.")
+            return
+
+        raw_path = body["filePath"].strip()
+        try:
+            clean_path = CleanBrowsePath(raw_path)
+        except ErrForbiddenPath:
+            writeError(w, 400, ErrCodeInvalidPath, "Akses ke direktori terlarang ditolak.", {"path": raw_path})
+            return
+        except ErrNotAbsolutePath:
+            writeError(w, 400, ErrCodeInvalidPath, "Path harus berupa path absolut.", {"path": raw_path})
+            return
+
+        if not os.path.isfile(clean_path):
+            writeError(w, 404, ErrCodeInvalidPath, "File target tidak ditemukan.", {"path": clean_path})
+            return
+
+        raw_timeout = body.get("timeoutSec", 10)
+        timeout_sec = raw_timeout if isinstance(raw_timeout, int) else 10
+        rt_info = RuntimeInfo(
+            Available=self._sandbox.Available,
+            Runtime=self._sandbox.Runtime,
+            Image=self._sandbox.Image,
+            ImageReady=self._sandbox.ImageReady,
+        )
+
+        try:
+            res = AnalyzeFile(clean_path, timeout_sec=timeout_sec, runtime_info=rt_info)
+        except RuntimeUnavailableError as exc:
+            writeError(w, 503, ErrCodeRuntimeUnavailable, str(exc))
+            return
+        except Exception as exc:
+            writeError(w, 500, ErrCodeInternalError, f"Gagal menganalisis file di sandbox: {exc}")
+            return
+
+        writeJSON(w, 200, res)
+
 
 def NewServer(
     store: StatusStore,
     sandbox: SandboxStatus,
     web_dir: str | Path | None = None,
     manifest_path: str | Path | None = None,
+    vault_dir: str | Path | None = None,
 ) -> Server:
     """Constructs an API Server and registers v1 routes."""
-    return Server(store, sandbox, web_dir=web_dir, manifest_path=manifest_path)
+    return Server(
+        store,
+        sandbox,
+        web_dir=web_dir,
+        manifest_path=manifest_path,
+        vault_dir=vault_dir,
+    )

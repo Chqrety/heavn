@@ -241,6 +241,55 @@ class TestAPI(unittest.TestCase):
             finally:
                 store.Close()
 
+    def test_quarantine_and_sandbox_unavailable(self) -> None:
+        from cmd.heavn.main import dbStatusAdapter
+        from internal.db import db as db_mod
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = db_mod.Open(os.path.join(tmp_dir, "heavn.db"))
+            try:
+                sample = os.path.join(tmp_dir, "dropper.sh")
+                with open(sample, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\necho test\n")
+
+                srv = NewServer(
+                    dbStatusAdapter(store),
+                    SandboxStatus(Available=False, Runtime="none", ImageReady=False),
+                    vault_dir=os.path.join(tmp_dir, "vault"),
+                )
+
+                # Sandbox returns 503 when runtime unavailable
+                rec_sbx = ResponseRecorder()
+                req_sbx = newTestRequest("POST", "/api/v1/sandbox/analyze")
+                req_sbx.body = json.dumps({"filePath": sample}).encode("utf-8")
+                srv.ServeHTTP(rec_sbx, req_sbx)
+                self.assertEqual(rec_sbx.Code, 503)
+
+                # Quarantine -> list -> restore -> delete
+                rec_q = ResponseRecorder()
+                req_q = newTestRequest("POST", "/api/v1/quarantine")
+                req_q.body = json.dumps(
+                    {"filePath": sample, "threatName": "Test.Dropper", "detectionMethod": "heuristic"}
+                ).encode("utf-8")
+                srv.ServeHTTP(rec_q, req_q)
+                self.assertEqual(rec_q.Code, 201)
+                qid = str(_decodeJSONObject(rec_q.Body)["id"])
+                self.assertFalse(os.path.exists(sample))
+
+                rec_list = ResponseRecorder()
+                srv.ServeHTTP(rec_list, newTestRequest("GET", "/api/v1/quarantine"))
+                self.assertEqual(rec_list.Code, 200)
+                items = _decodeJSONObject(rec_list.Body)["items"]
+                assert isinstance(items, list)
+                self.assertEqual(len(items), 1)
+
+                rec_res = ResponseRecorder()
+                srv.ServeHTTP(rec_res, newTestRequest("POST", f"/api/v1/quarantine/{qid}/restore"))
+                self.assertEqual(rec_res.Code, 200)
+                self.assertTrue(os.path.exists(sample))
+            finally:
+                store.Close()
+
 
 if __name__ == "__main__":
     _ = unittest.main()
