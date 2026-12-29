@@ -9,10 +9,10 @@
 
 ## 1. Ringkasan Produk
 
-**HEAVN** adalah aplikasi Antivirus Lokal berbasis Linux berbentuk **single binary Go** dengan Local Web UI minimalis yang di-embed langsung ke dalam binary (`go:embed`). Aplikasi ini menggabungkan deteksi statis berlapis (hash, pattern matching, dan static heuristics), brankas karantina terenkripsi AES-256-GCM, updater database signature tanpa restart, serta **Dynamic Sandbox** berbasis container Alpine Linux + `strace` untuk menganalisis perilaku syscall file mencurigakan secara terisolasi.
+**HEAVN** adalah aplikasi Antivirus Lokal berbasis Linux dengan backend **Python (>= 3.11)** dan Local Web UI minimalis yang disajikan langsung oleh server HTTP Python. Aplikasi ini menggabungkan deteksi statis berlapis (hash, pattern matching, dan static heuristics), brankas karantina terenkripsi AES-256-GCM, updater database signature tanpa restart, serta **Dynamic Sandbox** berbasis container Alpine Linux + `strace` untuk menganalisis perilaku syscall file mencurigakan secara terisolasi.
 
 ### Tujuan Desain Utama
-1. **Zero-Dependency Runtime & Build:** Pure-Go SQLite (`modernc.org/sqlite`, tanpa CGO) dan UI ter-embed agar kompilasi dan eksekusi portabel lintas distro Linux.
+1. **Minimal-Dependency Runtime:** Memaksimalkan standard library Python (`sqlite3`, `http.server`, `re`, `hashlib`, `subprocess`) sehingga ringan dan portabel lintas distro Linux.
 2. **Modular untuk Kerja Paralel (4 Minggu):** Pembagian modul jelas dengan batas kontrak tegas di [CONTRACTS.md](./CONTRACTS.md) sehingga dua anggota tim dapat bekerja paralel tanpa konflik dan mudah di-take over.
 3. **Minimalist & Aman:** Antarmuka Web lokal 3-state yang langsung pakai (dengan folder picker bawaan) dan isolasi ketat untuk eksekusi dinamis.
 
@@ -21,17 +21,17 @@
 ## 2. Ruang Lingkup Fitur
 
 ### F1 — Core Scanner
-- Memindai direktori target secara rekursif menggunakan Go worker pool konkuren.
+- Memindai direktori target secara rekursif menggunakan worker pool konkuren (`concurrent.futures`).
 - **Aturan Skip Wajib:**
   - Melewati direktori virtual sistem: `/proc`, `/sys`, `/dev` (baik sebagai root maupun subpath).
   - Melewati file dengan ukuran `> 100 MB` (`104.857.600` bytes).
-  - Tidak mengikuti symlink direktori (`os.Lstat` / `WalkDir` non-follow) untuk mencegah infinite loop.
-- Mengalirkan progres real-time melalui **Server-Sent Events (SSE)** dan mendukung pembatalan instan via `context.Context`.
+  - Tidak mengikuti symlink direktori (`os.walk(..., followlinks=False)` / `os.lstat`) untuk mencegah infinite loop.
+- Mengalirkan progres real-time melalui **Server-Sent Events (SSE)** dan mendukung pembatalan instan via `threading.Event`.
 
 ### F2 — Deteksi Statis Berlapis
 Setiap file yang lolos filter F1 dievaluasi berurutan melalui 3 lapisan (berhenti pada kecocokan pasti pertama untuk hash/pattern, atau lanjut evaluasi heuristik jika belum cocok):
 1. **Layer 1 — Hash Lookup (SHA-256):** Hitung SHA-256 file dan cocokkan terhadap tabel `signatures` (`type = 'hash'`) di SQLite.
-2. **Layer 2 — Pattern / Regex Matching:** Evaluasi isi file menggunakan `regexp` / `bytes` bawaan Go (tanpa library C eksternal seperti YARA C-bindings) terhadap aturan `signatures` (`type = 'pattern'`).
+2. **Layer 2 — Pattern / Regex Matching:** Evaluasi isi file menggunakan modul `re` bawaan Python (tanpa library C eksternal seperti YARA C-bindings) terhadap aturan `signatures` (`type = 'pattern'`).
 3. **Layer 3 — Static Heuristics:** Skor deterministik `0–100` (detail aturan di [CONTRACTS.md](./CONTRACTS.md)) berdasarkan:
    - Mismatch magic bytes vs ekstensi file.
    - Shannon entropy tinggi pada tipe file non-terkompresi.
@@ -70,7 +70,7 @@ Setiap file yang lolos filter F1 dievaluasi berurutan melalui 3 lapisan (berhent
 
 ## 3. Antarmuka Pengguna (Local Web UI Minimalis — 3 State)
 
-Seluruh aset frontend (`HTML`, `CSS`, `JS` vanilla tanpa build step rumit) di-embed ke dalam binary Go via `go:embed`.
+Seluruh aset frontend (`HTML`, `CSS`, `JS` vanilla tanpa build step rumit) disajikan langsung oleh server HTTP Python dari direktori `web/`.
 
 ### Komponen Persisten: Header Tipis
 - Nama aplikasi, status versi DB + total signature, tombol **"Update DB"**, dan tombol **"Karantina"** (membuka panel/modal daftar file terkarantina untuk Restore / Hapus Permanen).
@@ -108,16 +108,15 @@ Hal-hal berikut **TIDAK** masuk dalam cakupan proyek ini:
 
 ## 5. Arsitektur Modular & Pembagian Kerja Paralel
 
-Struktur paket Go dirancang agar minim dependensi silang dan mengacu pada [CONTRACTS.md](./CONTRACTS.md):
+Struktur paket Python dirancang agar minim dependensi silang dan mengacu pada [CONTRACTS.md](./CONTRACTS.md):
 
 | Paket | Tanggung Jawab | Fokus Pengerjaan |
 | :--- | :--- | :--- |
-| `internal/store` | Koneksi `modernc.org/sqlite`, migrasi skema, CRUD metadata/signatures/quarantine/history | Dev Utama |
+| `internal/db` | Koneksi `sqlite3` (WAL), migrasi skema, CRUD metadata/signatures/quarantine/history, updater `manifest.json` | Dev Utama |
 | `internal/scanner` | Traversal direktori, worker pool, deteksi hash/pattern/heuristics, manajemen cancel | Dev Utama |
 | `internal/quarantine` | Manajemen key lokal, enkripsi/dekripsi AES-256-GCM (`0600`), restore & delete | Dev Utama |
-| `internal/updater` | Fetch `manifest.json`, validasi, transaksi upsert signature | Partner (via agent) |
 | `internal/sandbox` | Deteksi `podman`/`docker`, eksekusi container hardened + `strace`, parser & scorer | Partner / Dev Utama |
-| `internal/api` & `web/` | HTTP router, endpoint REST + SSE, folder browser, dan Web UI 3-state (`go:embed`) | Partner (via agent) |
+| `internal/api` & `web/` | HTTP router, endpoint REST + SSE, folder browser, dan Web UI 3-state | Partner (via agent) |
 
 ---
 
@@ -139,7 +138,7 @@ Bagian ini sengaja dikosongkan sementara untuk diisi setelah konsultasi skenario
 
 ## 7. Kriteria Penerimaan Ringkas (Definition of Done)
 
-- Binary kompilasi bersih di Linux dengan `CGO_ENABLED=0 go build`.
+- Aplikasi berjalan bersih di Linux dengan Python >= 3.11 dan seluruh test `pytest` lulus.
 - Seluruh alur UI 3-state berjalan tanpa mengetik path manual.
 - File uji terdeteksi dapat dikarantina (`0600`, terenkripsi), di-restore, dan dihapus permanen.
 - Update DB via `manifest.json` memperbarui hitungan signature di header tanpa restart.

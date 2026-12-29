@@ -4,7 +4,7 @@ Dokumen ini adalah kontrak antarmuka tunggal (**single source of truth**) untuk 
 
 ---
 
-## 1. Skema Database SQLite (`modernc.org/sqlite`, Non-CGO)
+## 1. Skema Database SQLite (`sqlite3` Stdlib Python)
 
 **Pragmas Wajib saat Inisialisasi Koneksi:**
 ```sql
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS db_metadata (
 - `manifest_url` (URL/path lokal default untuk update DB)
 
 ### 1.2 `signatures`
-Menyimpan signature hash SHA-256 dan pola regex Go.
+Menyimpan signature hash SHA-256 dan pola regex.
 
 ```sql
 CREATE TABLE IF NOT EXISTS signatures (
@@ -51,7 +51,7 @@ CREATE INDEX IF NOT EXISTS idx_signatures_type_active ON signatures (type, activ
 CREATE INDEX IF NOT EXISTS idx_signatures_value ON signatures (value);
 ```
 - Jika `type = 'hash'`: `value` adalah hex lowercase SHA-256 (64 karakter).
-- Jika `type = 'pattern'`: `value` adalah ekspresi regex kompatibel RE2 (`regexp.Compile` bawaan Go).
+- Jika `type = 'pattern'`: `value` adalah ekspresi regex standar (`re.compile` bawaan Python).
 
 ### 1.3 `quarantine_items`
 Menyimpan metadata file yang dienkripsi di folder karantina (enkripsi AES-256-GCM; format isi file di vault: `[12-byte random nonce][ciphertext + 16-byte GCM tag]`, izin file `0600`).
