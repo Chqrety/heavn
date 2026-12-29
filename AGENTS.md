@@ -25,10 +25,12 @@ heavn/
 │   ├── index.html               # Minimalist 3-State UI + Header + Modal Karantina & Sandbox
 │   ├── styles.css
 │   └── app.js                   # Vanilla JS tanpa build step / bundler
+├── docs/
+│   ├── draft/                   # Task aktif / rencana yang sedang dikerjakan (NN-<slug>.md)
+│   └── done/                    # Arsip task yang sudah selesai (NN-<slug>.md)
 ├── PRD.md
 ├── CONTRACTS.md
-├── AGENTS.md
-└── TASKS.md
+└── AGENTS.md
 ```
 
 **Aturan Ketergantungan Antar-Paket:**
@@ -107,3 +109,12 @@ Setiap kali diminta melakukan commit dan push, wajib mengikuti urutan berikut:
 4. **Format Conventional Commits:** Gunakan `<type>(<scope>): <deskripsi singkat>` (mis. `feat(api): tambah endpoint status`, `fix(db): perbaiki pragma WAL`).
 5. **Gaya Pesan Commit:** Judul to the point (maksimal 50–72 karakter), kalimat aktif/imperatif, tanpa basa-basi.
 6. **Push & Laporan:** Setelah seluruh perubahan ter-commit rapi, jalankan `git push` ke branch aktif dan laporkan ringkasan commit yang dibuat.
+
+---
+
+## 6. Aturan Dokumentasi Task (`docs/`)
+
+1. **Struktur Folder:** Seluruh dokumen task disimpan di `docs/draft/` (rencana/task aktif) dan `docs/done/` (task yang sudah selesai).
+2. **Penamaan & Penomoran:** Gunakan format dua digit urut diikuti slug deskriptif (`NN-<slug>.md`, mis. `01-init-project.md`, `02-testing-and-revision.md`).
+3. **Checklist Wajib:** Setiap item task di dalam dokumen wajib menggunakan format checklist Markdown (`- [ ]` / `- [x]`) untuk memantau progres.
+4. **Arsip Otomatis:** Saat seluruh item pada sebuah file di `docs/draft/` selesai, pindahkan file tersebut ke `docs/done/` menggunakan `git mv`.
