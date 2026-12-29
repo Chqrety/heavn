@@ -13,6 +13,7 @@ from typing import final
 
 from internal.api import server as api
 from internal.db import db
+from internal.sandbox import sandbox
 
 
 @final
@@ -81,6 +82,32 @@ class dbStatusAdapter:
         ]
         return self._store.ApplyManifestUpdate(ctx, version, published_at, db_sigs)
 
+    def InsertQuarantineItem(self, ctx: object, item: dict[str, object]) -> None:
+        self._store.InsertQuarantineItem(
+            ctx,
+            db.QuarantineItem(
+                ID=str(item["ID"]),
+                OriginalPath=str(item["OriginalPath"]),
+                OriginalName=str(item["OriginalName"]),
+                SHA256=str(item["SHA256"]),
+                ThreatName=str(item["ThreatName"]),
+                DetectionMethod=str(item["DetectionMethod"]),
+                FileSize=int(item["FileSize"]),  # type: ignore[arg-type]
+                OriginalMode=int(item["OriginalMode"]),  # type: ignore[arg-type]
+                VaultFilename=str(item["VaultFilename"]),
+                QuarantinedAt=str(item["QuarantinedAt"]),
+            ),
+        )
+
+    def ListQuarantineItems(self, ctx: object = None) -> list[db.QuarantineItem]:
+        return self._store.ListQuarantineItems(ctx)
+
+    def GetQuarantineItem(self, ctx: object, item_id: str) -> db.QuarantineItem:
+        return self._store.GetQuarantineItem(ctx, item_id)
+
+    def DeleteQuarantineItem(self, ctx: object, item_id: str) -> bool:
+        return self._store.DeleteQuarantineItem(ctx, item_id)
+
 
 @final
 class _CLIArgs(argparse.Namespace):
@@ -96,18 +123,12 @@ def defaultDataDir() -> str:
 
 
 def detectSandboxStatus() -> api.SandboxStatus:
-    runtime = "none"
-    if shutil.which("podman") is not None:
-        runtime = "podman"
-    elif shutil.which("docker") is not None:
-        runtime = "docker"
-
-    # Image readiness & runner execution are implemented in T3.2/T3.3.
+    info = sandbox.DetectRuntime()
     return api.SandboxStatus(
-        Available=False,
-        Runtime=runtime,
-        Image="heavn-sandbox:alpine",
-        ImageReady=False,
+        Available=info.Available,
+        Runtime=info.Runtime,
+        Image=info.Image,
+        ImageReady=info.ImageReady,
     )
 
 
@@ -151,7 +172,8 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         sandbox_status = detectSandboxStatus()
-        api_server = api.NewServer(dbStatusAdapter(store), sandbox_status)
+        vault_dir = os.path.join(args.dataDir, "vault")
+        api_server = api.NewServer(dbStatusAdapter(store), sandbox_status, vault_dir=vault_dir)
 
         host, port = _parseAddr(args.addr)
         http_server = ThreadingHTTPServer((host, port), api_server.Handler())
